@@ -35,6 +35,10 @@ This document defines the Entity Relationship Graph, which is the data structure
 
 **Single model. Minimum variance. Simple by default.**
 
+**Why relationships exist at all.** Relationships are not bookkeeping — they are what lets DCM act on a system instead of a pile of independent resources. From the graph DCM **auto-resolves dependencies** (a VM that `requires` a network triggers the network's provisioning), **orders lifecycle operations** (build, suspend, destroy, and rehydrate in dependency order), computes **blast radius** (what is affected if this entity changes state), and rolls up cost and ownership. Without the relationship the platform cannot sequence or reason about impact; the relationship is the price of that automation.
+
+**Users should rarely hand-write relationships.** The common case is **inferred**, not authored. A catalog item or resource type declares its standard relationships once (the structural ceiling, §8.1); when a consumer requests it, DCM expands those automatically (§9). A consumer only writes an explicit relationship for the **exception** — a non-standard cross-link the catalog could not know about. So the model below is rich because it has to express every case the platform may encounter, but the day-to-day authoring surface is small.
+
 The worst outcome is a data model with different mechanisms for expressing similar concepts. Every relationship in DCM — whether a VM requires storage, an application contains a web server, or a resource references a Business Unit — is expressed using the same structure. The only things that vary are the relationship type, role, and nature — all of which are declared fields, not structural differences.
 
 ---
@@ -136,6 +140,11 @@ Relationship types form a fixed standard vocabulary. Every type has an inverse �
 | `peer` | `peer` | Equal relationship — neither owns, requires, or contains the other |
 | `manages` | `managed_by` | This entity has lifecycle management authority over the related entity |
 
+**`references` and `peer` exist so `requires`/`depends_on` are not overloaded** — they capture associations that carry *no* lifecycle coupling, which the dependency types must never imply:
+
+- **`references`** — a non-owning, non-dependent cross-link for context and reporting. *Use case:* a VM `references` its **Business Unit** / Cost Center / Product Owner so cost rollup, ownership, and reporting work — but destroying or suspending the Business Unit must **not** touch the VM. If you used `requires` here, deleting an org record would cascade into infrastructure.
+- **`peer`** — an equal association where **neither** side owns or depends on the other. *Use case:* the **members of a cluster** (two database replicas, two firewall HA partners) are peers — they are aware of and coordinate with each other, but neither is the other's component or owner, so lifecycle authority sits on each independently rather than cascading one-way.
+
 ---
 
 ## 5. Relationship Roles
@@ -190,11 +199,22 @@ Nature describes the **structural character** of a relationship — what it mean
 | `operational` | The related entity is needed for operation but is not part of the definition | Required — declared on relationship | Web server depends on load balancer |
 | `informational` | The related entity provides context or reference only — no operational dependency | Not applicable | Resource references its Business Unit |
 
+> **`informational` is a nature, not a duplicate of the `references` type.** They sit on **different axes**: *type* is what the relationship is (`references`, `peer`, `manages`, …); *nature* is how much the entities depend on each other (`constituent` / `operational` / `informational`). `informational` is the one nature that carries **no lifecycle coupling** — it is what tells the engine "track this edge but never cascade lifecycle across it." It is not interchangeable with `references`: an **informational `peer`** (two entities aware of each other, no dependency) and an **informational `manages`** (a management relationship kept for audit/reporting visibility only) are both meaningful and neither is a `references`. Collapsing `informational` into `references` would lose the ability to mark a peer or management edge as lifecycle-inert. It is retained for that reason.
+
 ---
 
 ## 6a. Relationship Type × Nature Matrix
 
-The two dimensions of every relationship — type and nature — form a matrix of valid combinations. This matrix makes explicit what each combination means semantically and what behavioral rules apply. Not all 18 combinations are valid.
+Type and nature form a matrix; not every combination is valid. **In practice you only need four cells** — the rest are either invalid or rare:
+
+| Common combination | Means | Lifecycle policy |
+|--------------------|-------|------------------|
+| `requires` + `constituent` | core component (VM ↔ its boot disk) | required |
+| `depends_on` + `operational` | operational/allocated dependency (incl. cross-tenant) | required |
+| `references` + `informational` | business context (Business Unit, Cost Center, Owner) | none |
+| `peer` + `operational`\|`informational` | cluster members / HA partners | per side / none |
+
+The full matrix below is the **reference** for the remaining (rarer or invalid) combinations and the exact behavioral rule per cell. The four rows above are what the overwhelming majority of relationships use.
 
 | | `constituent` | `operational` | `informational` |
 |---|---|---|---|
@@ -229,7 +249,7 @@ The relationship **nature** determines whether a cross-tenant relationship is pe
 
 ### 6b.2 Hard Tenancy Declaration
 
-Tenants declare their cross-tenant relationship policy. This is enforced by the GateKeeper Policy Engine at request time:
+Tenants declare their cross-tenant relationship policy. This is enforced by the Gating Policy Engine at request time:
 
 ```yaml
 tenant:
@@ -440,7 +460,7 @@ This rule applies automatically and silently when the hierarchy resolves cleanly
 **Not all multi-recommendation scenarios are conflicts.** The hierarchy resolves most cases deterministically. A conflict worth surfacing occurs when:
 
 1. **Adjacent hierarchy levels** — two relationships recommend actions that are one step apart (e.g., `notify` vs `suspend`) — the hierarchy resolves it but the ambiguity is worth surfacing
-2. **An immutable lifecycle lock couldn't be honored** — a GateKeeper set `on_related_destroy: destroy` with `immutable_ceiling: absolute` but `retain` from another relationship won per REL-018
+2. **An immutable lifecycle lock couldn't be honored** — a Gating Policy set `on_related_destroy: destroy` with `immutable_ceiling: absolute` but `retain` from another relationship won per REL-018
 3. **`notify` is the winning action** — inherently means human decision required; the notification should include the full conflict picture
 
 **Conflict severity:**
@@ -468,7 +488,7 @@ lifecycle_conflict_record:
     - relationship_uuid: <uuid>
       related_entity_uuid: <VM-B uuid>
       recommended_action: retain
-      source: gatekeeper_policy
+      source: gating_policy
       policy_uuid: <uuid>
     - relationship_uuid: <uuid>
       related_entity_uuid: <VM-C uuid>
@@ -868,7 +888,7 @@ Resource Type Specification default
     → Consumer declaration at request time
       → Transformation Policy (may set override: constrained)
         → Validation Policy (checks — no modification)
-          → GateKeeper Policy (may set override: immutable)
+          → Gating Policy (may set override: immutable)
             → DCM System Policies REL-008, REL-009 (non-overridable)
 ```
 
@@ -889,7 +909,7 @@ lifecycle_policy:
     value: retain
     metadata:
       override: immutable
-      locked_by_policy_uuid: <uuid of Global GateKeeper>
+      locked_by_policy_uuid: <uuid of Global Gating Policy>
       locked_at_level: global
       basis_for_value: "Compliance mandate — storage must outlive VM for audit retention"
       immutable_ceiling: absolute
